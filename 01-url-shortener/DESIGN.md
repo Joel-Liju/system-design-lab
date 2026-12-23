@@ -27,6 +27,10 @@
 
 **Why peak x3:** capacity is sized for the busiest moments, not the average, or the system falls over at peak.
 
+## Code generation strategy
+The strategy that I choose is the counter increment, and then encode it into base62. 
+As this ensures that, I don't have to constantly check for collisions, instead, I can just store this in a shared location with a lock, and ensure that, when people access it, they can use the lock to use it.
+
 ## Open questions
 - What is the percentile for 50 ms
 - what database to use

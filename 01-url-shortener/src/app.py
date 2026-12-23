@@ -1,30 +1,32 @@
 from fastapi import FastAPI
 import random
 import string
-from pydantic import BaseModel
+from pydantic import BaseModel, AnyHttpUrl, HttpUrl
 from fastapi.responses import RedirectResponse
 from fastapi import HTTPException, status
+from src.ids import encode, decode
+from src.db import make_pool
+from src.repository import LinkRepository
+from contextlib import asynccontextmanager
+import re
 
-app = FastAPI()
 
-# In-memory store: code -> long_url. Replaced by Postgres in 1.3.
-STORE: dict[str, str] = {}
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Context manager for lifespan of the app."""
+    app.state.client = make_pool()
+    app.state.client.wait()
+    yield
+    app.state.client.close()
 
-ALPHABET =  string.digits + string.ascii_uppercase + string.ascii_lowercase  # 62 chars
+app = FastAPI(lifespan=lifespan)
 
 class ShortenRequest(BaseModel):
-    url: str
+    url: AnyHttpUrl
 
-def generate_code() -> str:
-    """Return a new short code not already in STORE.
-    Contract: non-empty, URL-safe, unique among stored codes.
-    Keep it simple. Proper ID generation is session 1.2.
-    """
-    while True:
-        code = ''.join(random.choices(ALPHABET, k=8))
-        if code not in STORE:
-            return code
-
+def validate_url_regex(url):
+    pattern = r'^https?://(?:[-\w.])+(?:[:\d]+)?(?:/[\w/_.]*)?(?:\?[\w&=%.]*)?(?:#\w*)?$'
+    return re.match(pattern, url)
 
 @app.post("/shorten", status_code=201)
 def shorten(request: ShortenRequest):  # TODO: add a Pydantic body model (HttpUrl gives you the 422)
@@ -32,13 +34,14 @@ def shorten(request: ShortenRequest):  # TODO: add a Pydantic body model (HttpUr
     201 -> {"code": str, "short_url": str}
     422 -> body missing, or url is not a valid http/https URL
     """
-    if not request.url.startswith(("http://", "https://")):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Invalid order ID"
-        )
-    code = generate_code()
-    STORE[code] = request.url
+    # if not validate_url_regex(str(request.url)):
+    #     raise HTTPException(
+    #         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+    #         detail="Invalid URL. Must be a valid http/https URL",
+    #     )
+    linkRepository = LinkRepository(app.state.client)
+    id = linkRepository.create(str(request.url))
+    code = encode(id)
     return {"code": code, "short_url": f"http://localhost:8000/{code}"}
 
 
@@ -46,9 +49,14 @@ def shorten(request: ShortenRequest):  # TODO: add a Pydantic body model (HttpUr
 def redirect(code: str):
     """302 with Location header = stored long URL.
     404 if the code is unknown."""
-    if code not in STORE:
+    try:
+        id = decode(code)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Code not found")
+    linkRepository = LinkRepository(app.state.client)
+    long_url = linkRepository.get(id)
+    if not long_url:
         raise HTTPException(status_code=404, detail="Code not found")
 
-    return RedirectResponse(url=STORE[code], status_code=302)
-    
-    
+    return RedirectResponse(url=long_url, status_code=302)
+
